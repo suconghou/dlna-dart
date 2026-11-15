@@ -14,6 +14,7 @@ String removeTrailing(String pattern, String from) {
 }
 
 String trimLeading(String pattern, String from) {
+  if (pattern.isEmpty) return from;
   var i = 0;
   while (from.startsWith(pattern, i)) {
     i += pattern.length;
@@ -28,6 +29,14 @@ String htmlEncode(String text) {
       .replaceAll('>', '&gt;')
       .replaceAll("'", '&#39;')
       .replaceAll('"', '&quot;');
+}
+
+bool _referenceHasInvalidScheme(String ref) {
+  if (ref.startsWith('/')) return false;
+  final colon = ref.indexOf(':');
+  if (colon <= 0) return false;
+  final scheme = ref.substring(0, colon);
+  return !RegExp(r'^[A-Za-z][A-Za-z0-9+\-.]*$').hasMatch(scheme);
 }
 
 class DLNADevice {
@@ -53,12 +62,22 @@ class DLNADevice {
     if (s == null) {
       throw Exception('not found controlURL');
     }
-    final path = s['controlURL']?.toString() ?? '';
+    final path = (s['controlURL']?.toString() ?? '').trim();
     if (path.startsWith('http://') || path.startsWith('https://')) {
       return path;
     }
-    final base = info.URLBase.endsWith('/') ? info.URLBase : '${info.URLBase}/';
-    return Uri.parse(base).resolve(path).toString();
+    final base = Uri.parse(
+      info.URLBase.endsWith('/') ? info.URLBase : '${info.URLBase}/',
+    );
+    if (path.isEmpty) return base.toString();
+    // `_urn:schemas-upnp-org:service:AVTransport_control` is a URL path.
+    // Uri.resolve treats the colon as a scheme and throws.
+    if (_referenceHasInvalidScheme(path)) {
+      final prefix = base.path.endsWith('/') ? base.path : '${base.path}/';
+      final rel = path.startsWith('/') ? path.substring(1) : path;
+      return '${base.origin}$prefix$rel';
+    }
+    return base.resolve(path).toString();
   }
 
   Future<String> request(String action, List<int> data) {
@@ -127,32 +146,34 @@ class PositionPoller {
   final DLNADevice _dev;
   StreamController<PositionParser> position;
   Timer? _timer;
-  bool _isPolling = false;
+  var _polling = false;
+  var _gen = 0;
   PositionPoller(this._dev, this.position);
 
   void start() {
-    if (_isPolling) return;
-    _isPolling = true;
-    _tick();
+    if (_polling) return;
+    _polling = true;
+    _poll(++_gen);
   }
 
   void stop() {
-    if (!_isPolling) return;
-    _isPolling = false;
+    _polling = false;
+    _gen++;
     _timer?.cancel();
+    _timer = null;
   }
 
-  Future<void> _tick() async {
-    if (!_isPolling) return;
+  Future<void> _poll(int gen) async {
+    if (gen != _gen) return;
     try {
       final text = await _dev.position();
-      if (_isPolling && !position.isClosed) {
+      if (gen == _gen && !position.isClosed) {
         position.add(PositionParser(text));
       }
     } catch (_) {
     } finally {
-      if (_isPolling) {
-        _timer = Timer(const Duration(seconds: 2), _tick);
+      if (gen == _gen) {
+        _timer = Timer(const Duration(seconds: 2), () => _poll(gen));
       }
     }
   }
@@ -210,7 +231,7 @@ class XmlText {
   static String pauseActionXml() => _envelope(_av, 'Pause');
   static String stopActionXml() => _envelope(_av, 'Stop');
   static String getPositionXml() => _envelope(_av, 'GetPositionInfo');
-  static String seekToXml(sk) =>
+  static String seekToXml(String sk) =>
       _envelope(_av, 'Seek', '<Unit>REL_TIME</Unit><Target>$sk</Target>');
   static String getCurrentTransportActionsXml() =>
       _envelope(_av, 'GetCurrentTransportActions');
@@ -246,12 +267,36 @@ class DLNAHttp {
   static const _timeout = Duration(seconds: 15);
 
   static Future<String> _send(
-    Future<HttpClientRequest> reqFuture,
+    Future<HttpClientRequest> Function() open,
     Uri uri, {
     Map<String, Object>? headers,
     List<int>? data,
   }) async {
-    final req = await reqFuture.timeout(_timeout);
+    Object? last;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await _once(open, uri, headers: headers, data: data);
+      } on HttpException catch (e) {
+        last = e;
+        final closed = e.message.contains(
+          'Connection closed before full header',
+        );
+        if (attempt == 1 || !closed) rethrow;
+      }
+    }
+    throw last ?? Exception('request $uri failed');
+  }
+
+  static Future<String> _once(
+    Future<HttpClientRequest> Function() open,
+    Uri uri, {
+    Map<String, Object>? headers,
+    List<int>? data,
+  }) async {
+    final req = await open().timeout(_timeout);
+    // Many renderers drop keep-alive sockets and then the next call
+    // fails before any response headers arrive.
+    req.persistentConnection = false;
     headers?.forEach(req.headers.set);
     if (data != null) {
       req.contentLength = data.length;
@@ -265,14 +310,14 @@ class DLNAHttp {
     return body;
   }
 
-  static Future<String> get(Uri uri) => _send(_client.getUrl(uri), uri);
+  static Future<String> get(Uri uri) => _send(() => _client.getUrl(uri), uri);
 
   static Future<String> post(
     Uri uri,
     Map<String, Object> headers,
     List<int> data,
   ) {
-    return _send(_client.postUrl(uri), uri, headers: headers, data: data);
+    return _send(() => _client.postUrl(uri), uri, headers: headers, data: data);
   }
 }
 
@@ -331,7 +376,7 @@ class DeviceManager {
     _locationKeys.removeWhere((_, key) => !deviceList.containsKey(key));
   }
 
-  onMessage(String message) async {
+  Future<void> onMessage(String message) async {
     if (_disposed) return;
     final pkt = _SsdpPacket.parse(message);
     if (pkt == null) return;
@@ -477,7 +522,7 @@ class DLNAManager {
           dm.onMessage(String.fromCharCodes(d.data).trim());
         } catch (_) {}
       }
-    });
+    }, onError: (_) {});
   }
 
   Future<void> _joinMulticast(RawDatagramSocket socket) async {

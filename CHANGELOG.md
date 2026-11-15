@@ -10,5 +10,6 @@
 ## [0.1.0] - downgrade dependencies
 ## [0.1.1] - close SSDP client socket on stop
 ## [0.1.2] - devices stream is broadcast , dispose inactive devices , handle SSDP byebye , escape DIDL metadata
+## [0.1.3] - join urn-like controlURL paths , close SOAP sockets after each request , retry a dropped connection , stop duplicate position polls , ignore SSDP socket errors
 
 
