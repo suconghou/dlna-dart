@@ -1,3 +1,5 @@
+## [unreleased]
+- send M-SEARCH from each IPv4 interface so discovery still works when the default route is a VPN
 ## [0.0.1] - init dlna-dart.
 ## [0.0.2] - support reusePort option.
 ## [0.0.3] - use xml 5.1.2.
