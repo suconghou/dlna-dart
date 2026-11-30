@@ -7,3 +7,5 @@ environment:
   sdk: '>=3.8.0 <4.0.0'
 dependencies:
   xml: '>=6.5.0 <8.0.0'
+dev_dependencies:
+  test: ^1.25.0

@@ -454,6 +454,53 @@ class DeviceManager {
   }
 }
 
+/// Non-loopback IPv4 addresses used as extra M-SEARCH sources.
+Future<List<InternetAddress>> localIpv4Addresses() async {
+  try {
+    final interfaces = await NetworkInterface.list(
+      includeLinkLocal: false,
+      type: InternetAddress.anyIPv4.type,
+      includeLoopback: false,
+    );
+    final seen = <String>{};
+    final addrs = <InternetAddress>[];
+    for (final interface in interfaces) {
+      for (final addr in interface.addresses) {
+        if (addr.type != InternetAddressType.IPv4) continue;
+        if (!seen.add(addr.address)) continue;
+        addrs.add(addr);
+      }
+    }
+    return addrs;
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// Bind an ephemeral UDP socket on each address. A failed bind is skipped
+/// so a single unusable interface cannot abort discovery.
+Future<List<RawDatagramSocket>> bindSearchSockets(
+  Iterable<InternetAddress> addrs,
+) async {
+  final sockets = <RawDatagramSocket>[];
+  for (final addr in addrs) {
+    try {
+      final socket = await RawDatagramSocket.bind(addr, 0);
+      try {
+        socket.setRawOption(
+          RawSocketOption(
+            RawSocketOption.levelIPv4,
+            RawSocketOption.IPv4MulticastInterface,
+            addr.rawAddress,
+          ),
+        );
+      } catch (_) {}
+      sockets.add(socket);
+    } catch (_) {}
+  }
+  return sockets;
+}
+
 class DLNAManager {
   static const String UPNP_IP_V4 = '239.255.255.250';
   static const int UPNP_PORT = 1900;
@@ -461,8 +508,10 @@ class DLNAManager {
   Timer? _sender;
   RawDatagramSocket? _socket_server;
   RawDatagramSocket? _socket_client;
+  final List<RawDatagramSocket> _iface_clients = [];
   StreamSubscription? _clientSubscription;
   StreamSubscription? _serverSubscription;
+  final List<StreamSubscription> _iface_subscriptions = [];
   int _searchCount = 0;
   DeviceManager? _deviceManager;
 
@@ -498,9 +547,14 @@ class DLNAManager {
       _serverSubscription = _listen(server, dm);
       if (!_isCurrent(dm)) return dm;
 
-      _sendSearchRequest(client);
+      // Also send M-SEARCH from each local IPv4 address so discovery
+      // still works when the default route is a VPN.
+      await _bindIfaceClients(dm);
+      if (!_isCurrent(dm)) return dm;
+
+      _sendSearchRequest();
       _sender = Timer.periodic(const Duration(seconds: 2), (_) {
-        _sendSearchRequest(client);
+        _sendSearchRequest();
       });
       return dm;
     } catch (_) {
@@ -564,7 +618,21 @@ class DLNAManager {
     if (!joined) socket.joinMulticast(UPNP_AddressIPv4);
   }
 
-  Future<void> _sendSearchRequest(RawDatagramSocket socket) async {
+  Future<void> _bindIfaceClients(DeviceManager dm) async {
+    final sockets = await bindSearchSockets(await localIpv4Addresses());
+    if (!_isCurrent(dm)) {
+      for (final socket in sockets) {
+        socket.close();
+      }
+      return;
+    }
+    for (final socket in sockets) {
+      _iface_clients.add(socket);
+      _iface_subscriptions.add(_listen(socket, dm));
+    }
+  }
+
+  Future<void> _sendSearchRequest() async {
     const renderer = 'urn:schemas-upnp-org:device:MediaRenderer:1';
     const av = 'urn:schemas-upnp-org:service:AVTransport:1';
     final List<String> stList;
@@ -583,18 +651,21 @@ class DLNAManager {
     }
 
     for (var i = 0; i < stList.length; i++) {
-      if (!identical(_socket_client, socket)) return;
-      socket.send(
-        utf8.encode(
-          'M-SEARCH * HTTP/1.1\r\n'
-          'HOST: 239.255.255.250:1900\r\n'
-          'ST: ${stList[i]}\r\n'
-          'MX: ${_searchCount == 0 ? 1 : 3}\r\n'
-          'MAN: "ssdp:discover"\r\n\r\n',
-        ),
-        UPNP_AddressIPv4,
-        UPNP_PORT,
+      final client = _socket_client;
+      if (client == null) return;
+      final bytes = utf8.encode(
+        'M-SEARCH * HTTP/1.1\r\n'
+        'HOST: 239.255.255.250:1900\r\n'
+        'ST: ${stList[i]}\r\n'
+        'MX: ${_searchCount == 0 ? 1 : 3}\r\n'
+        'MAN: "ssdp:discover"\r\n\r\n',
       );
+      client.send(bytes, UPNP_AddressIPv4, UPNP_PORT);
+      for (final socket in List<RawDatagramSocket>.from(_iface_clients)) {
+        try {
+          socket.send(bytes, UPNP_AddressIPv4, UPNP_PORT);
+        } catch (_) {}
+      }
       if (i < stList.length - 1) {
         await Future.delayed(const Duration(milliseconds: 30));
       }
@@ -609,8 +680,16 @@ class DLNAManager {
     _clientSubscription = null;
     _serverSubscription?.cancel();
     _serverSubscription = null;
+    for (final sub in _iface_subscriptions) {
+      sub.cancel();
+    }
+    _iface_subscriptions.clear();
     _socket_client?.close();
     _socket_client = null;
+    for (final socket in _iface_clients) {
+      socket.close();
+    }
+    _iface_clients.clear();
     _socket_server?.close();
     _socket_server = null;
     _deviceManager?.dispose();
