@@ -36,6 +36,29 @@ main(List<String> args) async {
 
 ```
 
+## Android
+
+Android drops multicast packets for apps by default. Without a
+`WifiManager.MulticastLock` the search still works for devices that answer
+M-SEARCH (the reply is unicast), but `ssdp:alive` / `ssdp:byebye` NOTIFY
+packets are dropped, so the device list only refreshes by polling and
+offline devices linger until they time out. Some vendor ROMs are stricter
+and drop multicast entirely.
+
+This package is pure Dart and cannot acquire the lock for you. In your app:
+
+```xml
+<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+```
+
+```kotlin
+val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+val lock = wifi.createMulticastLock("dlna_dart").apply { setReferenceCounted(true) }
+lock.acquire()
+// ... discover ...
+lock.release()
+```
+
 **python version**
 
 https://github.com/suconghou/dlna-python

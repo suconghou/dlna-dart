@@ -5,7 +5,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DART="${DART:-/home/box/sdk/dart-sdk/bin/dart}"
+DART="${DART:-$(command -v dart || true)}"
+if [[ -z "$DART" ]]; then
+  echo "dart not found, set DART=/path/to/dart" >&2
+  exit 1
+fi
 PHONE_NS=dlna-phone
 RENDER_NS=dlna-render
 VPN_NS=dlna-vpn
